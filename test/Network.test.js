@@ -1405,6 +1405,20 @@ describe('Network', () => {
       await waitFor(() => scp.aborted === 1);
     }));
 
+  it('should ignore a store dataset that completes after the connection was reset', () =>
+    withServer(SlowStoreScp, 2146, async (server, errors) => {
+      const peer = new RawPeer(2146, { sopClass: StorageClass.MrImageStorage });
+      await peer.associate();
+      peer.socket.write(
+        RawPeer.pData(peer.command(storeRequest()), peer.data(Buffer.alloc(8), true))
+      );
+      const [scp] = server.clients;
+      await waitFor(() => scp.finishStore);
+      peer.socket.resetAndDestroy();
+      await waitFor(() => errors.some((e) => e.includes('ECONNRESET')) && !scp.dimse);
+      expect(() => scp.finishStore(undefined)).to.not.throw();
+    }));
+
   it('should report a server that aborts without closing the connection', async () => {
     const server = net.createServer({ allowHalfOpen: true }, (socket) => {
       socket.on('error', () => {});

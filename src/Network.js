@@ -723,6 +723,7 @@ class Network extends AsyncEventEmitter {
               await this._whileBlockedOnConsumer(
                 () =>
                   new Promise((resolve, reject) => {
+                    let settled = false;
                     const onError = (error) => {
                       cleanup();
                       reject(error);
@@ -734,6 +735,7 @@ class Network extends AsyncEventEmitter {
                       }
                     };
                     const cleanup = () => {
+                      settled = true;
                       storeStream.off('error', onError);
                       storeStream.off('close', onClose);
                     };
@@ -744,6 +746,9 @@ class Network extends AsyncEventEmitter {
                       this.dimse,
                       presentationContext,
                       (dataset) => {
+                        if (settled) {
+                          return;
+                        }
                         cleanup();
                         this.dimse.setDataset(dataset);
                         // Everything up to here ran in the suspended window. _performDimse
