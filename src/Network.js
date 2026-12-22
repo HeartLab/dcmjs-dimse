@@ -1032,6 +1032,9 @@ class Network extends AsyncEventEmitter {
 
     this.timeoutIntervalId = setInterval(() => {
       const current = Date.now();
+      if (this.lastPduTime && this.socket.writableLength > 0) {
+        this.lastPduTime = current;
+      }
       let timedOut = false;
       let error = undefined;
       if (

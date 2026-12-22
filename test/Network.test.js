@@ -582,6 +582,15 @@ class SlowStoreScp extends AcceptingScp {
   }
 }
 
+class LargeGetScp extends AcceptingScp {
+  cGetRequest(request, callback) {
+    const response = CGetResponse.fromRequest(request);
+    response.setStatus(Status.Success);
+    response.setDataset(new Dataset({ PatientComments: 'A'.repeat(32 * 1024 * 1024) }));
+    callback([response]);
+  }
+}
+
 const storeRequest = () =>
   new CStoreRequest(
     new Dataset({ SOPClassUID: StorageClass.MrImageStorage, SOPInstanceUID: '1.2.3' })
@@ -1435,6 +1444,31 @@ describe('Network', () => {
     server.close();
     expect(events).to.deep.equal(['networkError', 'closed']);
   }).timeout(5000);
+
+  it('should not time out a peer that is still receiving a large instance', () =>
+    withServer(
+      LargeGetScp,
+      2148,
+      async (server, errors) => {
+        const peer = new RawPeer(2148, {
+          sopClass: SopClass.StudyRootQueryRetrieveInformationModelGet,
+        });
+        await peer.associate();
+        const get = CGetRequest.createStudyGetRequest('1.2.3');
+        const query = get.getDataset().getDenaturalizedDataset();
+        peer.socket.write(RawPeer.pData(peer.command(get), peer.data(query, true)));
+        const { socket } = server.clients[0];
+        await waitFor(() => socket.writableNeedDrain);
+        peer.socket.pause();
+        await new Promise((resolve) => setTimeout(resolve, 2500));
+        expect(errors).to.be.empty;
+        expect(socket.destroyed).to.be.false;
+        peer.socket.resume();
+        await waitFor(() => socket.writableLength === 0);
+        await waitFor(() => errors.some((e) => e.includes('Exceeded PDU timeout')));
+      },
+      { pduTimeout: 1000 }
+    )).timeout(10000);
 
   it('should close a connection that requests a second association', () =>
     withServer(CountingScp, 2141, async (server, errors) => {
