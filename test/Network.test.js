@@ -591,6 +591,20 @@ class LargeGetScp extends AcceptingScp {
   }
 }
 
+class WarningFindScp extends AcceptingScp {
+  cFindRequest(request) {
+    const context = this.association.getAcceptedPresentationContextFromRequest(request);
+    const respond = (status) => {
+      const command = CFindResponse.fromRequest(request);
+      command.setStatus(status);
+      this._sendDimse({ context, command });
+    };
+    respond(Status.PendingWithWarning);
+    setTimeout(() => respond(Status.PendingWithWarning), 50);
+    setTimeout(() => respond(Status.Success), 100);
+  }
+}
+
 const storeRequest = () =>
   new CStoreRequest(
     new Dataset({ SOPClassUID: StorageClass.MrImageStorage, SOPInstanceUID: '1.2.3' })
@@ -1444,6 +1458,38 @@ describe('Network', () => {
     server.close();
     expect(events).to.deep.equal(['networkError', 'closed']);
   }).timeout(5000);
+
+  it('should receive every match from a server that does not support an optional key', async () => {
+    const server = new Server(WarningFindScp);
+    server.listen(2149);
+    const statuses = [];
+    const client = new Client();
+    const find = CFindRequest.createStudyFindRequest({ PatientID: '*' });
+    find.on('response', (response) => statuses.push(response.getStatus()));
+    client.addRequest(find);
+    let closed = false;
+    client.on('closed', () => (closed = true));
+    client.send('127.0.0.1', 2149, 'CALLINGAET', 'CALLEDAET');
+    await waitFor(() => closed);
+    server.close();
+    expect(statuses).to.deep.equal([
+      Status.PendingWithWarning,
+      Status.PendingWithWarning,
+      Status.Success,
+    ]);
+  });
+
+  it('should release requests once they have completed', () =>
+    withServer(AcceptingScp, 2150, async (server) => {
+      const client = new Client();
+      const requests = Array.from({ length: 5 }, () => new CEchoRequest());
+      requests.forEach((request) => client.addRequest(request));
+      let pending;
+      requests[4].on('done', () => (pending = client.network.pending.length));
+      client.send('127.0.0.1', 2150, 'CALLINGAET', 'CALLEDAET');
+      await waitFor(() => pending !== undefined);
+      expect(pending).to.equal(0);
+    }));
 
   it('should not time out a peer that is still receiving a large instance', () =>
     withServer(

@@ -892,7 +892,8 @@ class Network extends AsyncEventEmitter {
       );
       if (request) {
         request.raiseResponseEvent(response);
-        if (response.getStatus() !== Status.Pending) {
+        if (![Status.Pending, Status.PendingWithWarning].includes(response.getStatus())) {
+          this.pending.splice(this.pending.indexOf(request), 1);
           request.raiseDoneEvent();
         }
       }
