@@ -1582,6 +1582,7 @@ declare class Server extends AsyncEventEmitter<AsyncEventEmitter.EventMap> {
       connectTimeout?: number;
       associationTimeout?: number;
       pduTimeout?: number;
+      maxConnectionsPerIp?: number;
       logCommandDatasets?: boolean;
       logDatasets?: boolean;
       datasetReadOptions?: Record<string, unknown>;

@@ -1,4 +1,4 @@
-const { Association } = require('./../src/Association');
+const { Association, PresentationContext } = require('./../src/Association');
 const {
   CGetRequest,
   CStoreRequest,
@@ -314,5 +314,25 @@ describe('Association', () => {
     );
 
     expect(association.getPresentationContexts().length).to.be.eq(1);
+  });
+
+  it('should accept 128 presentation contexts and reject any more', () => {
+    const association = new Association('CALLINGAET', 'CALLEDAET');
+    for (let i = 0; i < 128; i++) {
+      association.addPresentationContext(SopClass.Verification);
+    }
+    expect(association.getPresentationContexts()[127].id).to.be.eq(255);
+    expect(() => association.addPresentationContext(SopClass.Verification)).to.throw(
+      'exceeds maximum 255'
+    );
+  });
+
+  it('should reject an excessive number of transfer syntaxes', () => {
+    const context = new PresentationContext(1, SopClass.Verification);
+    for (let i = 0; i < 256; i++) {
+      context.addTransferSyntaxUid(`1.2.${i}`);
+    }
+    expect(() => context.addTransferSyntaxUid('1.2.0')).to.not.throw();
+    expect(() => context.addTransferSyntaxUid('1.2.256')).to.throw('exceeds 256');
   });
 });

@@ -54,6 +54,9 @@ const { Writable, pipeline } = require('stream');
 const AsyncEventEmitter = require('async-eventemitter');
 const MemoryStream = require('memorystream');
 
+const MaxReceivedPduLength = 1024 * 1024;
+const MaxReceivedDimseLength = 4 * 1024 * 1024;
+
 //#region Network
 class Network extends AsyncEventEmitter {
   /**
@@ -77,7 +80,9 @@ class Network extends AsyncEventEmitter {
     this.requests = [];
     this.pending = [];
 
-    this.dimseStream = undefined;
+    this.associationPending = false;
+    this.terminated = false;
+    this.dimseBuffer = undefined;
     this.dimseStoreStream = undefined;
     this.dimseStoreStreamError = undefined;
     this._storeStreamErrorHandler = undefined;
@@ -128,9 +133,13 @@ class Network extends AsyncEventEmitter {
   sendAssociationAccept() {
     this.association.setImplementationClassUid(Implementation.getImplementationClassUid());
     this.association.setImplementationVersion(Implementation.getImplementationVersion());
+    const peerMaxPduLength = this.association.getMaxPduLength();
+    const maxPduLength = Implementation.getMaxPduLength();
     this.association.setMaxPduLength(
-      Math.min(this.association.getMaxPduLength(), Implementation.getMaxPduLength())
+      peerMaxPduLength === 0 ? maxPduLength : Math.min(peerMaxPduLength, maxPduLength)
     );
+
+    this.associationPending = false;
 
     const rq = new AAssociateAC(this.association);
     const rqPdu = rq.write();
@@ -391,7 +400,8 @@ class Network extends AsyncEventEmitter {
    */
   _sendPDataTF(command, pcId, maxPduLength) {
     const max = 4 * 1024 * 1024;
-    maxPduLength = maxPduLength === 0 ? max : Math.min(maxPduLength, max);
+    const min = 4 * 1024;
+    maxPduLength = maxPduLength === 0 ? max : Math.min(Math.max(maxPduLength, min), max);
 
     const commandDataset = command.getCommandDataset();
     const commandBuffer = commandDataset.getDenaturalizedCommandDataset();
@@ -453,9 +463,21 @@ class Network extends AsyncEventEmitter {
     try {
       raw.readPdu();
 
+      if (
+        (!this.association || this.associationPending) &&
+        raw.getType() !== RawPduType.AAssociateRQ &&
+        raw.getType() !== RawPduType.AAbort
+      ) {
+        throw new Error('PDU received before the association was accepted');
+      }
+
       switch (raw.getType()) {
         case RawPduType.AAssociateRQ: {
+          if (this.association) {
+            throw new Error('Association already requested');
+          }
           this.association = new Association();
+          this.associationPending = true;
           const pdu = new AAssociateRQ(this.association);
           pdu.read(raw);
           this.logId = this.association.getCallingAeTitle();
@@ -547,15 +569,15 @@ class Network extends AsyncEventEmitter {
 
         if (!this.dimse) {
           // Create stream to receive command
-          if (!this.dimseStream) {
-            this.dimseStream = MemoryStream.createWriteStream();
+          if (!this.dimseBuffer) {
+            this.dimseBuffer = new SmartBuffer();
             this.dimseStoreStream = undefined;
           }
         } else {
           // Create stream to receive dataset
           if (this.dimse.getCommandFieldType() === CommandFieldType.CStoreRequest) {
             if (!this.dimseStoreStream) {
-              this.dimseStream = undefined;
+              this.dimseBuffer = undefined;
               this.dimseStoreStream = this.createStoreWritableStream(
                 presentationContext,
                 this.dimse
@@ -569,24 +591,31 @@ class Network extends AsyncEventEmitter {
               this.dimseStoreStream.once('error', this._storeStreamErrorHandler);
             }
           } else {
-            if (!this.dimseStream) {
-              this.dimseStream = MemoryStream.createWriteStream();
+            if (!this.dimseBuffer) {
+              this.dimseBuffer = new SmartBuffer();
               this.dimseStoreStream = undefined;
             }
           }
         }
 
-        const stream = this.dimseStream || this.dimseStoreStream;
         if (this.dimseStoreStreamError) {
           throw this.dimseStoreStreamError;
         }
-        if (!stream.write(pdv.getValue())) {
-          await this._whileBlockedOnConsumer(() => this._waitForDrain(stream));
+        if (this.dimseBuffer) {
+          if (this.dimseBuffer.length + pdv.getValue().length > MaxReceivedDimseLength) {
+            throw new Error(`DIMSE length exceeds maximum ${MaxReceivedDimseLength}`);
+          }
+          this.dimseBuffer.writeBuffer(pdv.getValue());
+        } else if (pdv.getValue().length > 0) {
+          const stream = this.dimseStoreStream;
+          if (!stream.write(pdv.getValue())) {
+            await this._whileBlockedOnConsumer(() => this._waitForDrain(stream));
+          }
         }
 
         if (pdv.isLastFragment()) {
           if (pdv.isCommand()) {
-            const command = new Command(new Dataset(this.dimseStream.toBuffer()));
+            const command = new Command(new Dataset(this.dimseBuffer.toBuffer()));
             const type = command.getCommandFieldType();
             switch (type) {
               case CommandFieldType.CEchoRequest:
@@ -673,9 +702,10 @@ class Network extends AsyncEventEmitter {
             if (!this.dimse.hasDataset()) {
               this._performDimse(presentationContext, this.dimse);
               this.dimse = undefined;
+              this.dimseBuffer = undefined;
               return;
             }
-            this.dimseStream = undefined;
+            this.dimseBuffer = undefined;
             this.dimseStoreStream = undefined;
           } else {
             if (this.dimse.getCommandFieldType() === CommandFieldType.CStoreRequest) {
@@ -722,7 +752,7 @@ class Network extends AsyncEventEmitter {
                         // that stalls before responding can still trip the pduTimeout.
                         // Long-running, pre-response work belongs above, before callback().
                         this._performDimse(presentationContext, this.dimse);
-                        this.dimseStream = undefined;
+                        this.dimseBuffer = undefined;
                         this.dimseStoreStream = undefined;
                         this.dimse = undefined;
                         resolve();
@@ -731,15 +761,14 @@ class Network extends AsyncEventEmitter {
                   })
               );
             } else {
-              this.dimseStream.end();
               const dataset = new Dataset(
-                this.dimseStream.toBuffer(),
+                this.dimseBuffer.toBuffer(),
                 presentationContext.getAcceptedTransferSyntaxUid(),
                 this.datasetReadOptions
               );
               this.dimse.setDataset(dataset);
               this._performDimse(presentationContext, this.dimse);
-              this.dimseStream = undefined;
+              this.dimseBuffer = undefined;
               this.dimseStoreStream = undefined;
               this.dimse = undefined;
             }
@@ -750,7 +779,7 @@ class Network extends AsyncEventEmitter {
       log.error(`${this.logId} -> Error reading DIMSE: ${err.message}`);
       // Abandon the failed transfer so it can't bleed into the next one
       this._destroyDimseStream(this.dimseStoreStream, err);
-      this.dimseStream = undefined;
+      this.dimseBuffer = undefined;
       this.dimseStoreStream = undefined;
       this.dimseStoreStreamError = undefined;
       this._storeStreamErrorHandler = undefined;
@@ -930,12 +959,16 @@ class Network extends AsyncEventEmitter {
    */
   _wrapSocket() {
     this.socket.setTimeout(this.connectTimeout);
+    this.on('networkError', () => {
+      this.terminated = true;
+    });
     this.socket.on('connect', () => {
       this.connected = true;
       this.connectedTime = Date.now();
       this.emit('connect');
     });
     this.socket.on('timeout', () => {
+      this.socket.destroy();
       this._reset();
       const error = `${this.logId} -> Connection timeout`;
       log.error(error);
@@ -959,10 +992,12 @@ class Network extends AsyncEventEmitter {
           return cb(err);
         }
         const next = (i) => {
-          if (i >= pdus.length) {
+          if (i >= pdus.length || this.terminated) {
             return cb();
           }
-          this._processPdu(pdus[i]).then(() => next(i + 1), cb);
+          this._processPdu(pdus[i])
+            .then(() => this._waitForDrain(this.socket))
+            .then(() => next(i + 1), cb);
         };
         next(0);
       },
@@ -977,9 +1012,8 @@ class Network extends AsyncEventEmitter {
 
       // Tear down any in-flight DIMSE writable so downstream consumers don't hang
       this._destroyDimseStream(this.dimseStoreStream, err);
-      this._destroyDimseStream(this.dimseStream, err);
       this.dimseStoreStream = undefined;
-      this.dimseStream = undefined;
+      this.dimseBuffer = undefined;
 
       this._reset();
       if (err) {
@@ -997,7 +1031,7 @@ class Network extends AsyncEventEmitter {
       let error = undefined;
       if (
         this.connected &&
-        !this.lastPduTime &&
+        (!this.lastPduTime || !this.association || this.associationPending) &&
         current - this.connectedTime >= this.associationTimeout
       ) {
         error = `${this.logId} -> Exceeded association timeout (${this.associationTimeout}), closing connection...`;
@@ -1018,9 +1052,8 @@ class Network extends AsyncEventEmitter {
         // Destroy any half-received store stream and the socket rather than waiting
         // on the peer to close it.
         this._destroyDimseStream(this.dimseStoreStream);
-        this._destroyDimseStream(this.dimseStream);
         this.dimseStoreStream = undefined;
-        this.dimseStream = undefined;
+        this.dimseBuffer = undefined;
         this.socket.destroy();
         this._reset();
         log.error(error);
@@ -1109,11 +1142,15 @@ class PduAccumulator {
 
       buffer.readUInt8();
       const pduLength = buffer.readUInt32BE();
+      const maxLength = Math.max(MaxReceivedPduLength, Implementation.getMaxPduLength());
+      if (pduLength > maxLength) {
+        throw new Error(`PDU length ${pduLength} exceeds maximum ${maxLength}`);
+      }
       let dataNeeded = data.length - 6;
 
       if (pduLength > dataNeeded) {
-        this.receiving = data;
-        this.receivedLength = pduLength;
+        this.receiving = Buffer.allocUnsafe(pduLength + 6);
+        this.receivedLength = data.copy(this.receiving);
       } else {
         let pduData = data;
         let remaining = undefined;
@@ -1123,8 +1160,6 @@ class PduAccumulator {
           remaining = data.slice(pduLength + 6, dataNeeded + 6);
         }
 
-        this.receiving = undefined;
-        this.receivedLength = undefined;
         pdus.push(pduData);
 
         if (remaining) {
@@ -1132,25 +1167,16 @@ class PduAccumulator {
         }
       }
     } else {
-      let newPduData = Buffer.concat([this.receiving, data], this.receiving.length + data.length);
-      const pduLength = newPduData.length - 6;
+      const copied = data.copy(this.receiving, this.receivedLength);
+      this.receivedLength += copied;
+      if (this.receivedLength < this.receiving.length) {
+        return undefined;
+      }
 
-      if (pduLength < this.receivedLength) {
-        this.receiving = newPduData;
-      } else {
-        let remaining = undefined;
-        if (pduLength > this.receivedLength) {
-          remaining = newPduData.slice(this.receivedLength + 6, pduLength + 6);
-          newPduData = newPduData.slice(0, this.receivedLength + 6);
-        }
-
-        this.receiving = undefined;
-        this.receivedLength = undefined;
-        pdus.push(newPduData);
-
-        if (remaining) {
-          return remaining;
-        }
+      pdus.push(this.receiving);
+      this.receiving = undefined;
+      if (copied < data.length) {
+        return data.slice(copied);
       }
     }
 

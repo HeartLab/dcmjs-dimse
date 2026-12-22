@@ -205,7 +205,7 @@ class Client extends AsyncEventEmitter {
       this.emit('nEventReportRequest', request, callback);
     });
     network.on('networkError', (err) => {
-      socket.end();
+      socket.destroy();
       this.emit('networkError', err);
     });
     network.on('close', () => {

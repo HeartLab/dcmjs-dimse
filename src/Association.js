@@ -12,6 +12,9 @@ const Implementation = require('./Implementation');
 
 const { EOL } = require('os');
 
+const MaxPresentationContextId = 255;
+const MaxTransferSyntaxes = 256;
+
 //#region PresentationContext
 class PresentationContext {
   /**
@@ -67,6 +70,9 @@ class PresentationContext {
   addTransferSyntaxUid(transferSyntaxUid) {
     if (this.transferSyntaxes.includes(transferSyntaxUid)) {
       return;
+    }
+    if (this.transferSyntaxes.length >= MaxTransferSyntaxes) {
+      throw new Error(`Presentation context exceeds ${MaxTransferSyntaxes} transfer syntaxes`);
     }
     this.transferSyntaxes.push(transferSyntaxUid);
   }
@@ -512,6 +518,9 @@ class Association {
         pcId = id + 2;
       }
     });
+    if (pcId > MaxPresentationContextId) {
+      throw new Error(`Presentation context ID exceeds maximum ${MaxPresentationContextId}`);
+    }
     this.presentationContexts.push({
       id: pcId,
       context: new PresentationContext(pcId, abstractSyntaxUid),

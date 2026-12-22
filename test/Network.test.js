@@ -1,4 +1,13 @@
-const { PresentationContext } = require('./../src/Association');
+const { Association, PresentationContext } = require('./../src/Association');
+const {
+  AAbort,
+  AAssociateAC,
+  AAssociateRQ,
+  AReleaseRQ,
+  PDataTF,
+  Pdv,
+  RawPdu,
+} = require('./../src/Pdu');
 const { Scp, Server } = require('./../src/Server');
 const {
   CEchoRequest,
@@ -31,12 +40,16 @@ const Dataset = require('./../src/Dataset');
 const log = require('./../src/log');
 
 const http = require('http');
+const net = require('net');
+const tls = require('tls');
 const selfSigned = require('selfsigned');
 const crypto = require('crypto');
 const fs = require('fs');
 const mockFs = require('mock-fs');
 const chai = require('chai');
-const { Writable } = require('stream');
+const { Duplex, Writable } = require('stream');
+const v8 = require('v8');
+const vm = require('vm');
 const expect = chai.expect;
 
 const datasets = [
@@ -507,6 +520,139 @@ class SlowFinalizeScp extends Scp {
   }
 }
 SlowFinalizeScp.finalizeDelayMs = 2500;
+
+class LargeFindScp extends AcceptingScp {
+  cFindRequest(request, callback) {
+    const pending = CFindResponse.fromRequest(request);
+    pending.setStatus(Status.Pending);
+    pending.setDataset(new Dataset({ PatientID: '12345', PatientComments: 'A'.repeat(40000) }));
+    const success = CFindResponse.fromRequest(request);
+    success.setStatus(Status.Success);
+    callback([pending, success]);
+  }
+}
+
+class PendingScp extends AcceptingScp {
+  associationRequested() {}
+}
+
+class CountingScp extends PendingScp {
+  constructor(socket, opts) {
+    super(socket, opts);
+    this.requested = 0;
+    this.abortedFrom = [];
+  }
+  associationRequested() {
+    this.requested++;
+  }
+  abort() {
+    this.abortedFrom.push(this.socket.remoteAddress);
+  }
+}
+
+class RecordingStoreScp extends AcceptingScp {
+  createStoreWritableStream() {
+    return new Writable({
+      write: (chunk, _enc, cb) => {
+        RecordingStoreScp.writes.push(chunk.length);
+        cb();
+      },
+    });
+  }
+  createDatasetFromStoreWritableStream(writable, request, context, callback) {
+    callback(undefined);
+  }
+}
+RecordingStoreScp.writes = [];
+
+class SlowStoreScp extends AcceptingScp {
+  constructor(socket, opts) {
+    super(socket, opts);
+    this.aborted = 0;
+  }
+  createStoreWritableStream() {
+    return new Writable({ write: (chunk, _enc, cb) => cb(), final: () => {} });
+  }
+  createDatasetFromStoreWritableStream(writable, request, context, callback) {
+    this.finishStore = callback;
+  }
+  cStoreRequest() {}
+  abort() {
+    this.aborted++;
+  }
+}
+
+const storeRequest = () =>
+  new CStoreRequest(
+    new Dataset({ SOPClassUID: StorageClass.MrImageStorage, SOPInstanceUID: '1.2.3' })
+  );
+
+class RawPeer {
+  constructor(port, { maxPduLength = 262144, sopClass = SopClass.Verification } = {}) {
+    this.pdus = [];
+    this.closed = false;
+    this.association = new Association('CALLINGAET', 'CALLEDAET');
+    this.association.setMaxPduLength(maxPduLength);
+    this.pcId = this.association.addPresentationContext(sopClass);
+    this.association.addTransferSyntaxToPresentationContext(
+      this.pcId,
+      TransferSyntax.ImplicitVRLittleEndian
+    );
+    let received = Buffer.alloc(0);
+    this.socket = net.connect({ port, host: '127.0.0.1', allowHalfOpen: true });
+    this.socket.on('error', () => {});
+    this.socket.on('close', () => (this.closed = true));
+    this.socket.on('data', (data) => {
+      received = Buffer.concat([received, data]);
+      while (received.length >= 6 && received.length >= 6 + received.readUInt32BE(2)) {
+        const end = 6 + received.readUInt32BE(2);
+        this.pdus.push(received.subarray(0, end));
+        received = received.subarray(end);
+      }
+    });
+  }
+  async associate() {
+    this.socket.write(new AAssociateRQ(this.association).write().writePdu());
+    await waitFor(() => this.pdus.length === 1);
+    const raw = new RawPdu(this.pdus.shift());
+    raw.readPdu();
+    new AAssociateAC(this.association).read(raw);
+  }
+  static pData(...pdvs) {
+    const pdu = new PDataTF();
+    pdvs.forEach((pdv) => pdu.addPdv(pdv));
+    return pdu.write().writePdu();
+  }
+  command(request) {
+    const value = request.getCommandDataset().getDenaturalizedCommandDataset();
+    return new Pdv(this.pcId, value, true, true);
+  }
+  data(value, last) {
+    return new Pdv(this.pcId, value, false, last);
+  }
+}
+
+const waitFor = async (condition) => {
+  const deadline = Date.now() + 3000;
+  while (!condition()) {
+    if (Date.now() > deadline) {
+      throw new Error(`Timed out waiting for ${condition}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+};
+
+const withServer = async (scp, port, fn, opts) => {
+  const server = new Server(scp);
+  const errors = [];
+  server.on('networkError', (e) => errors.push(e.message));
+  server.listen(port, opts);
+  try {
+    await fn(server, errors);
+  } finally {
+    server.close();
+  }
+};
 
 describe('Network', () => {
   before(() => {
@@ -1081,5 +1227,402 @@ describe('Network', () => {
       }
     });
     client.send('127.0.0.1', 2115, 'CALLINGAET', 'CALLEDAET');
+  });
+
+  it('should reject a PDU whose declared length exceeds the maximum before reading its body', (done) => {
+    const server = new Server(AcceptingScp);
+    let serverError;
+    server.on('networkError', (e) => {
+      serverError = e;
+    });
+    server.listen(2116);
+
+    const socket = net.connect(2116, '127.0.0.1', () => {
+      const header = Buffer.alloc(6);
+      header.writeUInt8(0x04, 0);
+      header.writeUInt32BE(1024 * 1024 + 1, 2);
+      socket.write(header);
+    });
+    socket.on('error', () => {});
+    socket.on('close', () => {
+      try {
+        expect(serverError).to.exist;
+        expect(serverError.message).to.contain('PDU length 1048577 exceeds maximum 1048576');
+        server.close();
+        done();
+      } catch (err) {
+        server.close();
+        done(err);
+      }
+    });
+  });
+
+  it('should accept a PDU of exactly the maximum length', () =>
+    withServer(AcceptingScp, 2117, async () => {
+      const peer = new RawPeer(2117);
+      await peer.associate();
+      const echo = peer.command(new CEchoRequest());
+      const padding =
+        1024 * 1024 - RawPeer.pData(echo, peer.data(Buffer.alloc(0), false)).length + 6;
+      const pdu = RawPeer.pData(peer.data(Buffer.alloc(padding), false), echo);
+      expect(pdu.readUInt32BE(2)).to.be.eq(1024 * 1024);
+      peer.socket.write(pdu);
+      await waitFor(() => peer.pdus.length === 1);
+    }));
+
+  [
+    { proposed: 0, advertised: 262144, largestSent: undefined },
+    { proposed: 6, advertised: 6, largestSent: 4096 },
+    { proposed: 16384, advertised: 16384, largestSent: 16384 },
+  ].forEach(({ proposed, advertised, largestSent }, i) => {
+    it(`should negotiate and honour a proposed maximum PDU length of ${proposed}`, () =>
+      withServer(LargeFindScp, 2130 + i, async () => {
+        const peer = new RawPeer(2130 + i, {
+          maxPduLength: proposed,
+          sopClass: SopClass.StudyRootQueryRetrieveInformationModelFind,
+        });
+        await peer.associate();
+        expect(peer.association.getMaxPduLength()).to.be.eq(advertised);
+
+        const find = CFindRequest.createStudyFindRequest({ PatientID: '12345' });
+        const query = find.getDataset().getDenaturalizedDataset();
+        peer.socket.write(RawPeer.pData(peer.command(find), peer.data(query, true)));
+        const received = () => peer.pdus.reduce((total, pdu) => total + pdu.length, 0);
+        await waitFor(() => received() > 40000);
+        if (largestSent) {
+          const lengths = peer.pdus.map((pdu) => pdu.readUInt32BE(2));
+          expect(Math.max(...lengths)).to.be.eq(largestSent);
+        }
+      }));
+  });
+
+  it('should not hold memory per chunk while receiving a PDU', async () => {
+    v8.setFlagsFromString('--expose-gc');
+    const gc = vm.runInNewContext('gc');
+    const socket = new Duplex({ read() {}, write: (chunk, enc, cb) => cb() });
+    socket.setTimeout = () => {};
+    const scp = new AcceptingScp(socket);
+    scp.on('networkError', () => {});
+    socket.push(Buffer.from([0x01, 0, 0, 0x10, 0, 0]));
+
+    gc();
+    const before = process.memoryUsage().heapUsed;
+    for (let i = 0; i < 300; i++) {
+      for (let j = 0; j < 1000; j++) {
+        socket.push(Buffer.alloc(1));
+      }
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    await waitFor(() => scp.getStatistics().getBytesReceived() === 300006);
+    gc();
+    const growth = process.memoryUsage().heapUsed - before;
+    socket.destroy();
+    expect(growth).to.be.lessThan(20 * 1024 * 1024);
+  });
+
+  it('should close a connection that sends data before its association is accepted', () =>
+    withServer(PendingScp, 2121, async (server, errors) => {
+      const peer = new RawPeer(2121);
+      peer.socket.write(new AAssociateRQ(peer.association).write().writePdu());
+      peer.socket.write(RawPeer.pData(new Pdv(peer.pcId, Buffer.alloc(10), true, false)));
+      await waitFor(() => server.clients[0] && server.clients[0].socket.destroyed);
+      expect(errors[0]).to.contain('before the association was accepted');
+    }));
+
+  it('should close a connection that accepts its own association request', () =>
+    withServer(PendingScp, 2143, async (server, errors) => {
+      const peer = new RawPeer(2143);
+      const accept = new AAssociateAC(peer.association).write().writePdu();
+      peer.socket.write(new AAssociateRQ(peer.association).write().writePdu());
+      peer.socket.write(accept);
+      await waitFor(() => server.clients[0] && server.clients[0].socket.destroyed);
+      expect(errors).to.deep.equal(['PDU received before the association was accepted']);
+    }));
+
+  it('should close a client connection when the server violates the protocol', (done) => {
+    const errors = [];
+    let peerSocket;
+    const server = net.createServer({ allowHalfOpen: true }, (socket) => {
+      peerSocket = socket;
+      socket.on('error', () => {});
+      socket.once('data', () => {
+        const association = new Association('CALLINGAET', 'CALLEDAET');
+        socket.write(new AAssociateRQ(association).write().writePdu());
+      });
+    });
+    server.listen(2144, () => {
+      const client = new Client();
+      client.addRequest(new CEchoRequest());
+      client.on('networkError', (e) => errors.push(e.message));
+      client.on('closed', () => {
+        peerSocket.destroy();
+        server.close();
+        try {
+          expect(errors).to.deep.equal(['Association already requested']);
+          done();
+        } catch (err) {
+          done(err);
+        }
+      });
+      client.send('127.0.0.1', 2144, 'CALLINGAET', 'CALLEDAET');
+    });
+  });
+
+  it('should close a connection that requests a release without an association', () =>
+    withServer(AcceptingScp, 2122, async (server, errors) => {
+      const peer = new RawPeer(2122);
+      peer.socket.write(Buffer.concat(Array(100).fill(new AReleaseRQ().write().writePdu())));
+      await waitFor(() => server.clients[0] && server.clients[0].socket.destroyed);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(errors).to.have.lengthOf(1);
+      expect(errors[0]).to.contain('before the association was accepted');
+    }));
+
+  it('should close a connection after a single abort', () =>
+    withServer(CountingScp, 2140, async (server, errors) => {
+      const peer = new RawPeer(2140);
+      peer.socket.write(Buffer.concat(Array(100).fill(new AAbort(0, 0).write().writePdu())));
+      await waitFor(() => server.clients[0] && server.clients[0].socket.destroyed);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(server.clients[0].abortedFrom).to.have.lengthOf(1);
+      expect(server.clients[0].abortedFrom[0]).to.contain('127.0.0.1');
+      expect(errors).to.be.empty;
+    }));
+
+  it('should handle an abort queued behind a store after the peer has disconnected', () =>
+    withServer(SlowStoreScp, 2145, async (server) => {
+      const peer = new RawPeer(2145, { sopClass: StorageClass.MrImageStorage });
+      await peer.associate();
+      peer.socket.end(
+        Buffer.concat([
+          RawPeer.pData(peer.command(storeRequest()), peer.data(Buffer.alloc(8), true)),
+          new AAbort(0, 0).write().writePdu(),
+        ])
+      );
+      const [scp] = server.clients;
+      await waitFor(() => scp.finishStore && scp.socket.destroyed);
+      scp.finishStore(undefined);
+      await waitFor(() => scp.aborted === 1);
+    }));
+
+  it('should report a server that aborts without closing the connection', async () => {
+    const server = net.createServer({ allowHalfOpen: true }, (socket) => {
+      socket.on('error', () => {});
+      socket.once('data', () => socket.write(new AAbort(0, 0).write().writePdu()));
+    });
+    await new Promise((resolve) => server.listen(2147, resolve));
+    const events = [];
+    const client = new Client();
+    client.addRequest(new CEchoRequest());
+    client.on('networkError', () => events.push('networkError'));
+    client.on('closed', () => events.push('closed'));
+    client.send('127.0.0.1', 2147, 'CALLINGAET', 'CALLEDAET', { pduTimeout: 500 });
+    await waitFor(() => events.includes('closed'));
+    server.close();
+    expect(events).to.deep.equal(['networkError', 'closed']);
+  }).timeout(5000);
+
+  it('should close a connection that requests a second association', () =>
+    withServer(CountingScp, 2141, async (server, errors) => {
+      const peer = new RawPeer(2141);
+      const rq = new AAssociateRQ(peer.association).write().writePdu();
+      peer.socket.write(Buffer.concat(Array(100).fill(rq)));
+      await waitFor(() => server.clients[0] && server.clients[0].socket.destroyed);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(server.clients[0].requested).to.be.eq(1);
+      expect(errors).to.deep.equal(['Association already requested']);
+    }));
+
+  it('should close a connection whose DIMSE message never ends', () =>
+    withServer(AcceptingScp, 2123, async (server, errors) => {
+      const peer = new RawPeer(2123);
+      await peer.associate();
+      const fragment = RawPeer.pData(new Pdv(peer.pcId, Buffer.alloc(1000000), true, false));
+      for (let i = 0; i < 5; i++) {
+        peer.socket.write(fragment);
+      }
+      await waitFor(() => server.clients[0].socket.destroyed);
+      expect(errors[0]).to.contain('DIMSE length exceeds maximum');
+    }));
+
+  it('should not accumulate commands that have no dataset', () =>
+    withServer(AcceptingScp, 2124, async (server) => {
+      const peer = new RawPeer(2124);
+      await peer.associate();
+      peer.socket.write(RawPeer.pData(peer.command(new CEchoRequest())));
+      await waitFor(() => peer.pdus.length === 1);
+      expect(server.clients[0].dimseBuffer).to.be.undefined;
+    }));
+
+  it('should stop reading from a peer that does not read its responses', () =>
+    withServer(AcceptingScp, 2125, async (server) => {
+      const peer = new RawPeer(2125);
+      await peer.associate();
+      peer.socket.pause();
+      const echo = RawPeer.pData(peer.command(new CEchoRequest()));
+      peer.socket.write(Buffer.concat(Array(50000).fill(echo)));
+      const { socket } = server.clients[0];
+      await waitFor(() => socket.writableNeedDrain);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(socket.writableLength).to.be.lessThan(1024 * 1024);
+
+      peer.socket.resume();
+      await waitFor(() => peer.pdus.length === 50000);
+    })).timeout(10000);
+
+  it('should not write empty fragments to the store stream', () =>
+    withServer(RecordingStoreScp, 2126, async () => {
+      RecordingStoreScp.writes = [];
+      const peer = new RawPeer(2126, { sopClass: StorageClass.MrImageStorage });
+      await peer.associate();
+      const store = new CStoreRequest(
+        new Dataset({ SOPClassUID: StorageClass.MrImageStorage, SOPInstanceUID: '1.2.3' })
+      );
+      const empty = peer.data(Buffer.alloc(0), false);
+      peer.socket.write(
+        RawPeer.pData(
+          peer.command(store),
+          empty,
+          peer.data(Buffer.alloc(8), false),
+          empty,
+          peer.data(Buffer.alloc(0), true)
+        )
+      );
+      await waitFor(() => peer.pdus.length === 1);
+      expect(RecordingStoreScp.writes).to.deep.equal([8]);
+    }));
+
+  it('should close a connection that never sends an association request', function (done) {
+    this.timeout(5000);
+    const server = new Server(AcceptingScp);
+    let serverError;
+    server.on('networkError', (e) => {
+      serverError = e;
+    });
+    server.listen(2119, { associationTimeout: 1000 });
+
+    const socket = net.connect(2119, '127.0.0.1');
+    socket.on('error', () => {});
+    socket.on('close', () => {
+      try {
+        expect(serverError).to.exist;
+        expect(serverError.message).to.contain('Exceeded association timeout');
+        server.close();
+        done();
+      } catch (err) {
+        server.close();
+        done(err);
+      }
+    });
+  });
+
+  it('should close a connection that trickles bytes without completing an association', () =>
+    withServer(
+      AcceptingScp,
+      2127,
+      async (server, errors) => {
+        const peer = new RawPeer(2127);
+        peer.socket.write(Buffer.from([0x01, 0, 0, 0x10, 0, 0]));
+        const trickle = setInterval(() => peer.socket.write(Buffer.alloc(1)), 100);
+        try {
+          await waitFor(() => errors.length > 0);
+        } finally {
+          clearInterval(trickle);
+        }
+        expect(errors[0]).to.contain('Exceeded association timeout');
+        expect(server.clients[0].socket.destroyed).to.be.true;
+      },
+      { associationTimeout: 1000 }
+    )).timeout(5000);
+
+  it('should not apply the association timeout to an accepted association', () =>
+    withServer(
+      AcceptingScp,
+      2128,
+      async (server, errors) => {
+        const peer = new RawPeer(2128);
+        await peer.associate();
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        expect(errors).to.be.empty;
+        expect(server.clients[0].socket.destroyed).to.be.false;
+      },
+      { associationTimeout: 200 }
+    )).timeout(5000);
+
+  it('should limit concurrent connections per remote address', () =>
+    withServer(
+      AcceptingScp,
+      2129,
+      async () => {
+        const first = new RawPeer(2129);
+        await first.associate();
+        const second = new RawPeer(2129);
+        await second.associate();
+
+        const refused = new RawPeer(2129);
+        let ended = false;
+        refused.socket.on('end', () => (ended = true));
+        await waitFor(() => ended || refused.closed);
+        expect(first.closed || second.closed).to.be.false;
+
+        first.socket.destroy();
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        await new RawPeer(2129).associate();
+      },
+      { maxConnectionsPerIp: 2 }
+    ));
+
+  it('should count unfinished TLS handshakes towards the connection limit', () => {
+    const pems = selfSigned.generate([{ name: 'commonName', value: 'localhost' }], {
+      keySize: 2048,
+    });
+    const connectTls = () =>
+      new Promise((resolve) => {
+        const socket = tls.connect({ port: 2142, host: '127.0.0.1', rejectUnauthorized: false });
+        socket.on('error', () => resolve(undefined));
+        socket.on('close', () => resolve(undefined));
+        socket.on('secureConnect', () => resolve(socket));
+      });
+    return withServer(
+      PendingScp,
+      2142,
+      async () => {
+        const unfinished = [net.connect(2142, '127.0.0.1'), net.connect(2142, '127.0.0.1')];
+        await Promise.all(unfinished.map((s) => new Promise((r) => s.once('connect', r))));
+        expect(await connectTls()).to.be.undefined;
+
+        unfinished.forEach((socket) => socket.destroy());
+        for (let i = 0; i < 5; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          const socket = await connectTls();
+          expect(socket, `connection ${i} after the others closed`).to.exist;
+          socket.destroy();
+        }
+      },
+      { maxConnectionsPerIp: 2, securityOptions: { key: pems.private, cert: pems.cert } }
+    );
+  });
+
+  it('should destroy a connection on socket inactivity even if the peer never closes it', function (done) {
+    this.timeout(5000);
+    const server = new Server(AcceptingScp);
+    server.on('networkError', () => {
+      setTimeout(() => {
+        server.server.getConnections((err, count) => {
+          server.close();
+          socket.destroy();
+          try {
+            expect(count).to.be.eq(0);
+            done();
+          } catch (e) {
+            done(e);
+          }
+        });
+      }, 200);
+    });
+    server.listen(2120, { connectTimeout: 500, associationTimeout: 10000 });
+
+    const socket = net.connect({ port: 2120, host: '127.0.0.1', allowHalfOpen: true });
+    socket.on('error', () => {});
   });
 });

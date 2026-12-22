@@ -97,6 +97,8 @@ class Scp extends Network {
     });
     this.on('abort', ({ source, reason }) => {
       this.abort(source, reason);
+      this.terminated = true;
+      this.socket.destroy();
     });
   }
 
@@ -320,6 +322,7 @@ class Server extends AsyncEventEmitter {
    * @param {number} [opts.connectTimeout] - Connection timeout in milliseconds.
    * @param {number} [opts.associationTimeout] - Association timeout in milliseconds.
    * @param {number} [opts.pduTimeout] - PDU timeout in milliseconds.
+   * @param {number} [opts.maxConnectionsPerIp] - Maximum concurrent connections per remote address. Unlimited by default.
    * @param {boolean} [opts.logCommandDatasets] - Log DIMSE command datasets.
    * @param {boolean} [opts.logDatasets] - Log DIMSE datasets.
    * @param {Object} [opts.datasetReadOptions] - The read options to pass through to `DicomMessage._read()`.
@@ -368,17 +371,37 @@ class Server extends AsyncEventEmitter {
       );
       const client = new this.scp.class(socket, opts);
       client.connected = true;
+      client.connectedTime = Date.now();
       client.on('close', () => {
         this.statistics.addFromOtherStatistics(client.getStatistics());
       });
       client.on('networkError', (err) => {
-        socket.end();
+        socket.destroy();
         this.emit('networkError', err);
       });
       this.clients.push(client);
 
       this.clients = this.clients.filter((item) => item.connected);
     });
+    if (opts.maxConnectionsPerIp) {
+      const connections = new Map();
+      this.server.on('connection', (socket) => {
+        const { remoteAddress } = socket;
+        const count = (connections.get(remoteAddress) || 0) + 1;
+        connections.set(remoteAddress, count);
+        socket.on('close', () => {
+          const remaining = connections.get(remoteAddress) - 1;
+          if (remaining > 0) {
+            connections.set(remoteAddress, remaining);
+          } else {
+            connections.delete(remoteAddress);
+          }
+        });
+        if (count > opts.maxConnectionsPerIp) {
+          socket.destroy();
+        }
+      });
+    }
     this.server.on('listening', () => {
       log.info(`DICOM server listening on port ${port} ${opts.securityOptions ? '(TLS)' : ''}`);
       this.emit('listening');

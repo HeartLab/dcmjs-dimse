@@ -548,6 +548,7 @@ const server = new Server(TestScp);
 expectError(server.listen('2104'));
 expectError(server.listen(2104, '1'));
 expectType<void>(server.listen(2104));
+expectType<void>(server.listen(2104, { maxConnectionsPerIp: 10 }));
 expectType<void>(server.close());
 expectType<Statistics>(server.getStatistics());
 
